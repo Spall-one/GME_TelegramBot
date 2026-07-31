@@ -22,7 +22,8 @@ INSERT INTO balances (user_id, username, balance) VALUES
     (170495047, 'gigixy91', -3292.45),
     (554433221, 'rustincohle03', -3613.35),
     (1667436384, 'stefanostt', -4742.25),
-    (861107469, 'Henifax', -5618.1)
+    (861107469, 'Henifax', -5618.1),
+    (136029918, 'Padrennatura', -10535.85)
 ON CONFLICT(user_id) DO UPDATE SET
     username = excluded.username,
     balance = excluded.balance;

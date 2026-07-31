@@ -21,6 +21,8 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     ApplicationBuilder,
+    MessageHandler,
+    filters,
 )
 
 # ---------------------- CONFIG ----------------------
@@ -38,6 +40,15 @@ GME_TICKER = "GME"
 GROUP_TOPIC_CHAT_ID = -1001425180088
 ITALY_TZ = ZoneInfo("Europe/Rome")
 ADMIN_CHAT_ID = 68001743
+
+SPAM_KEYWORDS = (
+    "xstake",
+    "case opening",
+    "telegram stars",
+    "casino",
+    "airdrop",
+    "giveaway",
+)
 
 CHIUSURE_MERCATO = {
     "2026-01-01", "2026-04-03", "2026-05-25", "2026-06-19", "2026-01-19", "2026-02-16", "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25"
@@ -941,6 +952,30 @@ async def betTEST(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message_thread_id=getattr(update.message, "message_thread_id", None)
     )
 
+
+async def spam_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if not message or not update.effective_chat:
+        return
+
+    chat_type = update.effective_chat.type
+    if chat_type == "private":
+        return
+
+    text = (message.text or message.caption or "").lower()
+    sender_is_bot = bool(message.from_user and message.from_user.is_bot)
+    contains_spam_keyword = any(keyword in text for keyword in SPAM_KEYWORDS)
+
+    if not (sender_is_bot or contains_spam_keyword):
+        return
+
+    try:
+        await message.delete()
+        sender = message.from_user.username if message.from_user else "unknown"
+        logging.warning(f"Messaggio spam eliminato da @{sender} nella chat {update.effective_chat.id}")
+    except Exception as exc:
+        logging.warning(f"Impossibile eliminare messaggio sospetto: {exc}")
+
 # ---------------------- REMINDER ----------------------
 REMINDER_OFFSETS = [
     (180, "Mancano 3 ore"),
@@ -1065,6 +1100,7 @@ def main():
     application.add_handler(CommandHandler("chatid", chatid))
     application.add_handler(CommandHandler("tesoretto", tesoretto))
     application.add_handler(CommandHandler("betTEST", betTEST))
+    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, spam_guard))
 
     logging.info("Bot avviato con successo!")
     application.run_polling(
