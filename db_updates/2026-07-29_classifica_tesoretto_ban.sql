@@ -23,7 +23,7 @@ INSERT INTO balances (user_id, username, balance) VALUES
     (554433221, 'rustincohle03', -3613.35),
     (1667436384, 'stefanostt', -4742.25),
     (861107469, 'Henifax', -5618.1),
-    (136029918, 'Padrennatura', -10535.85)
+    (136029918, 'Padrennatura', -10515.85)
 ON CONFLICT(user_id) DO UPDATE SET
     username = excluded.username,
     balance = excluded.balance;
@@ -35,7 +35,7 @@ WHERE user_id NOT IN (
     1731769871, 337185860, 1141167031, 1614910657, 545408682,
     48769893, 5028744971, 1685735480, 8444135023, 425368353,
     2013733099, 569520278, 170495047, 554433221, 1667436384,
-    861107469
+    861107469, 136029918
 );
 
 -- Al 29/07/2026 deve restare non assegnato solo il tesoretto della

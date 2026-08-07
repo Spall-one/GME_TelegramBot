@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from flask import Flask
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -49,6 +49,27 @@ SPAM_KEYWORDS = (
     "airdrop",
     "giveaway",
 )
+
+BOT_COMMANDS = [
+    BotCommand("start", "Avvia il bot e mostra l'elenco comandi"),
+    BotCommand("help", "Mostra tutti i comandi disponibili"),
+    BotCommand("bet", "Registra una scommessa giornaliera"),
+    BotCommand("scommesse", "Mostra le scommesse del giorno"),
+    BotCommand("vincitore", "Calcola il vincitore dopo la chiusura"),
+    BotCommand("classifica", "Mostra la classifica completa"),
+    BotCommand("bilancio", "Mostra il tuo saldo personale"),
+    BotCommand("tesoretto", "Mostra il tesoretto disponibile"),
+    BotCommand("istruzioni", "Mostra il regolamento completo"),
+    BotCommand("id", "Invia il tuo ID Telegram all'admin"),
+    BotCommand("chatid", "Mostra il chat_id corrente"),
+    BotCommand("ban", "Admin: banna un utente"),
+    BotCommand("unban", "Admin: rimuove un ban"),
+    BotCommand("bannati", "Admin: mostra gli utenti bannati"),
+    BotCommand("admin", "Mostra gli admin della chat"),
+    BotCommand("bettest", "Test: scommessa di prova"),
+    BotCommand("testvincitore", "Test: simula il vincitore"),
+    BotCommand("testapi", "Test: verifica risposta bot"),
+]
 
 CHIUSURE_MERCATO = {
     "2026-01-01", "2026-04-03", "2026-05-25", "2026-06-19", "2026-01-19", "2026-02-16", "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25"
@@ -776,6 +797,13 @@ async def istruzioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.effective_message.text or "").lower() if update.effective_message else ""
+    if any(keyword in text for keyword in SPAM_KEYWORDS):
+        return
+    await help_command(update, context)
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "🤖 <b>Comandi disponibili</b>\n\n"
@@ -798,8 +826,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /bannati — mostra gli utenti bannati.\n"
         "• /admin — mostra gli amministratori della chat.\n\n"
         "<b>Test</b>\n"
-        "• /betTEST &lt;valore&gt; — comando di test per scommessa.\n"
-        "• /testVincitore — simula il calcolo del vincitore.\n"
+        "• /bettest &lt;valore&gt; — comando di test per scommessa.\n"
+        "• /testvincitore — simula il calcolo del vincitore.\n"
         "• /testapi — verifica che il bot risponda.\n"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
@@ -1064,8 +1092,17 @@ async def reminder_scheduler(application: Application):
             logging.error(f"Reminder loop error: {e}")
             await asyncio.sleep(5)
 
+async def configure_bot_commands(application: Application):
+    try:
+        await application.bot.set_my_commands(BOT_COMMANDS)
+        logging.info("Menu comandi Telegram aggiornato correttamente.")
+    except Exception as exc:
+        logging.warning(f"Impossibile aggiornare il menu comandi Telegram: {exc}")
+
+
 async def _post_init(application: Application):
     """Eseguito dopo l'inizializzazione: attiva JobQueue se presente, altrimenti fallback."""
+    await configure_bot_commands(application)
     asyncio.create_task(keep_alive_ping())
     jq = getattr(application, "job_queue", None)
     if jq is None:
@@ -1083,6 +1120,7 @@ async def _post_init(application: Application):
 def main():
     application: Application = ApplicationBuilder().token(TOKEN).post_init(_post_init).build()
 
+    application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("bet", bet))
     application.add_handler(CommandHandler("vincitore", vincitore))
     application.add_handler(CommandHandler("scommesse", scommesse))
@@ -1095,12 +1133,12 @@ def main():
     application.add_handler(CommandHandler("unban", unban))
     application.add_handler(CommandHandler("bannati", bannati))
     application.add_handler(CommandHandler("admin", admin))
-    application.add_handler(CommandHandler("testVincitore", testVincitore))
+    application.add_handler(CommandHandler(["testVincitore", "testvincitore"], testVincitore))
     application.add_handler(CommandHandler("testapi", testapi))
     application.add_handler(CommandHandler("chatid", chatid))
     application.add_handler(CommandHandler("tesoretto", tesoretto))
-    application.add_handler(CommandHandler("betTEST", betTEST))
-    application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, spam_guard))
+    application.add_handler(CommandHandler(["betTEST", "bettest"], betTEST))
+    application.add_handler(MessageHandler(filters.ALL, spam_guard), group=-1)
 
     logging.info("Bot avviato con successo!")
     application.run_polling(
