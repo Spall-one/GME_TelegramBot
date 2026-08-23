@@ -14,7 +14,15 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from flask import Flask
-from telegram import BotCommand, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -51,7 +59,6 @@ SPAM_KEYWORDS = (
 )
 
 BOT_COMMANDS = [
-    BotCommand("start", "Avvia il bot e mostra l'elenco comandi"),
     BotCommand("help", "Mostra tutti i comandi disponibili"),
     BotCommand("bet", "Registra una scommessa giornaliera"),
     BotCommand("scommesse", "Mostra le scommesse del giorno"),
@@ -1093,9 +1100,29 @@ async def reminder_scheduler(application: Application):
             await asyncio.sleep(5)
 
 async def configure_bot_commands(application: Application):
+    """Replace stale command menus in every scope used by this bot."""
+    scopes = (
+        BotCommandScopeDefault(),
+        BotCommandScopeAllPrivateChats(),
+        BotCommandScopeAllGroupChats(),
+        BotCommandScopeAllChatAdministrators(),
+        BotCommandScopeChat(chat_id=GROUP_TOPIC_CHAT_ID),
+    )
+    language_codes = (None, "it", "en", "ru")
+
     try:
-        await application.bot.set_my_commands(BOT_COMMANDS)
-        logging.info("Menu comandi Telegram aggiornato correttamente.")
+        for scope in scopes:
+            for language_code in language_codes:
+                await application.bot.delete_my_commands(
+                    scope=scope,
+                    language_code=language_code,
+                )
+                await application.bot.set_my_commands(
+                    BOT_COMMANDS,
+                    scope=scope,
+                    language_code=language_code,
+                )
+        logging.info("Menu comandi Telegram ripulito e aggiornato in tutti gli scope.")
     except Exception as exc:
         logging.warning(f"Impossibile aggiornare il menu comandi Telegram: {exc}")
 
