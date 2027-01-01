@@ -1,4 +1,4 @@
-# GME PredictorBot – versione stabile con fallback JobQueue
+# GME PredictorBot – versione stabile con fallback JobQueue v2
 # Python 3.11 – Librerie: python-telegram-bot, sqlite3, requests, flask, dotenv, asyncio
 
 import os
