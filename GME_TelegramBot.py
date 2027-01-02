@@ -12,6 +12,12 @@ from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from market_calendar import (
+    ITALY_TZ, is_calendar_supported, is_trading_day, previous_trading_day,
+    resolve_target_day, bet_cutoff, result_available_at, week_start as market_week_start,
+    weekly_payout_day,
+)
+
 from dotenv import load_dotenv
 from flask import Flask
 from telegram import (
@@ -37,16 +43,11 @@ from telegram.ext import (
 load_dotenv()
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 
-START_TIME = time(0, 0)
-CUTOFF_TIME = time(15, 30)
-MARKET_CLOSE_TIME = time(22, 10)
-
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 API_KEY = os.getenv("FINNHUB_API_KEY")
 GME_TICKER = "GME"
 
 GROUP_TOPIC_CHAT_ID = -1001425180088
-ITALY_TZ = ZoneInfo("Europe/Rome")
 ADMIN_CHAT_ID = 68001743
 
 SPAM_KEYWORDS = (
@@ -77,10 +78,6 @@ BOT_COMMANDS = [
     BotCommand("testvincitore", "Test: simula il vincitore"),
     BotCommand("testapi", "Test: verifica risposta bot"),
 ]
-
-CHIUSURE_MERCATO = {
-    "2026-01-01", "2026-04-03", "2026-05-25", "2026-06-19", "2026-01-19", "2026-02-16", "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25"
-}
 
 # ---------------------- FLASK (UNICO) ----------------------
 app = Flask(__name__)
@@ -284,9 +281,16 @@ def _get_gme_historical_closing_percentage(target_date):
 
 def get_gme_closing_percentage_for_date(target_date):
     today = datetime.now(ITALY_TZ).date()
-    
-    # Try Quote API first if target_date is today or yesterday (for robust live/fallback closing values)
-    if target_date in (today, today - timedelta(days=1)):
+    if not is_trading_day(target_date) or target_date > today:
+        return None
+
+    # Quote can still carry the last trading session over weekends and holidays.
+    # Always validate the quote's New York date before trusting its price.
+    try:
+        last_session = previous_trading_day(today)
+    except ValueError:
+        last_session = None
+    if target_date in (today, last_session):
         url = f"https://finnhub.io/api/v1/quote?symbol={GME_TICKER}&token={API_KEY}"
         try:
             data = requests.get(url, timeout=10).json()
@@ -304,8 +308,11 @@ def get_gme_closing_percentage_for_date(target_date):
 
 
 def get_gme_closing_percentage_yesterday():
-    yesterday = datetime.now(ITALY_TZ).date() - timedelta(days=1)
-    return _get_gme_historical_closing_percentage(yesterday)
+    try:
+        target = previous_trading_day(datetime.now(ITALY_TZ).date())
+    except ValueError:
+        return None
+    return get_gme_closing_percentage_for_date(target)
 
 
 # ---------------------- HANDLERS ----------------------
@@ -314,7 +321,6 @@ async def bet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.message.from_user.id
     now = datetime.now(ITALY_TZ)
     today_date = now.strftime("%Y-%m-%d")
-    weekday = now.weekday()
 
     c.execute("SELECT ban_until FROM bans WHERE user_id = ?", (user_id,))
     ban_record = c.fetchone()
@@ -328,13 +334,16 @@ async def bet(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Imposta un username Telegram per scommettere.")
         return
 
-    if weekday in [5, 6] or today_date in CHIUSURE_MERCATO:
+    if not is_calendar_supported(now.date()):
+        await update.message.reply_text("⚠️ Calendario NYSE non ancora aggiornato per questo anno.")
+        return
+    if not is_trading_day(now.date()):
         await update.message.reply_text(f"❌ Il mercato è chiuso oggi ({today_date}).")
         return
 
-    if not (START_TIME <= now.time() <= CUTOFF_TIME):
-        cutoff_str = f"{CUTOFF_TIME.hour:02d}:{CUTOFF_TIME.minute:02d}"
-        await update.message.reply_text(f"❌ Previsioni chiuse. Finestra: 00:00–{cutoff_str}.")
+    cutoff = bet_cutoff(now.date())
+    if now >= cutoff:
+        await update.message.reply_text(f"❌ Previsioni chiuse. Finestra: 00:00–{cutoff:%H:%M}.")
         return
 
     try:
@@ -457,15 +466,26 @@ async def chatid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def scommesse(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(ITALY_TZ)
-    today = now.strftime("%Y-%m-%d")
-    current_time = now.time()
-    c.execute("SELECT username, prediction FROM predictions WHERE date = ?", (today,))
+    try:
+        target = resolve_target_day(context.args, now.date())
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}")
+        return
+    target_date = target.isoformat()
+    if not is_trading_day(target):
+        await update.message.reply_text(
+            f"❌ Il mercato è chiuso il {target_date}. Usa /scommesse yesterday per l’ultima seduta precedente."
+        )
+        return
+    today = target == now.date()
+    day_label = "oggi" if today else target_date
+    c.execute("SELECT username, prediction FROM predictions WHERE date = ?", (target_date,))
     bets = c.fetchall()
     if not bets:
-        await update.message.reply_text("🎲 Nessuna scommessa registrata per oggi.")
+        await update.message.reply_text(f"🎲 Nessuna scommessa registrata per {day_label}.")
         return
-    msg = "🎲 <b>Scommesse di oggi:</b>\n\n"
-    if current_time >= CUTOFF_TIME:
+    msg = f"🎲 <b>Scommesse di {day_label}:</b>\n\n"
+    if not today or now >= bet_cutoff(target):
         bets = sorted(bets, key=lambda x: x[1])
         for uname, pred in bets:
             msg += f"@{uname}: {pred:.2f}%\n"
@@ -476,28 +496,44 @@ async def scommesse(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def tesoretto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     today = datetime.now(ITALY_TZ).date()
-    week_start = (today - timedelta(days=today.weekday())).strftime("%Y-%m-%d")
+    week_start = market_week_start(today)
     total = get_unassigned_pot(week_start)
     await update.message.reply_text(f"💰 <b>Tesoretto attuale:</b> {total:.2f}€", parse_mode=ParseMode.HTML)
 
 async def vincitore(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(ITALY_TZ)
-    date_offset = -1 if (context.args and context.args[0].lower() == "yesterday") else 0
-    target_day = (now + timedelta(days=date_offset)).date()
-    target_date = target_day.strftime("%Y-%m-%d")
-    date_obj = datetime.strptime(target_date, "%Y-%m-%d")
-
-    if date_offset == 0 and now.time() < MARKET_CLOSE_TIME:
-        await update.message.reply_text("⏳ Il mercato è ancora aperto! Prova dopo le 22:10.")
+    try:
+        target_day = resolve_target_day(context.args, now.date())
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}")
         return
-    if date_obj.weekday() in [5, 6] or target_date in CHIUSURE_MERCATO:
-        await update.message.reply_text(f"❌ Il mercato era chiuso il {target_date}.")
+    target_date = target_day.isoformat()
+
+    if not is_trading_day(target_day):
+        await update.message.reply_text(
+            f"❌ Il mercato era chiuso il {target_date}. Usa /vincitore yesterday per l’ultima seduta precedente."
+        )
+        return
+    available_at = result_available_at(target_day)
+    if now < available_at:
+        await update.message.reply_text(f"⏳ Risultati disponibili dopo le {available_at:%H:%M}.")
         return
 
     c.execute("SELECT result FROM winners WHERE date = ?", (target_date,))
     row = c.fetchone()
     if row:
         await update.message.reply_text(row[0], parse_mode=ParseMode.HTML)
+        return
+
+    # Cached results above are safe to read at any time. Do not settle an older
+    # day after a later settlement, which could corrupt the accumulated pot.
+    c.execute("SELECT MIN(date) FROM winners WHERE date > ?", (target_date,))
+    later_result = c.fetchone()[0]
+    if later_result:
+        await update.message.reply_text(
+            f"⚠️ Impossibile ricalcolare {target_date}: esiste già un risultato del {later_result}. "
+            "Serve un ripristino amministrativo dei saldi."
+        )
         return
 
     c.execute("SELECT user_id, username, prediction FROM predictions WHERE date = ?", (target_date,))
@@ -520,7 +556,7 @@ async def vincitore(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bettors_today = {p[0] for p in players}
     non_bettors = {uid: uname for uid, uname in all_users.items() if uid not in bettors_today}
 
-    week_start = (date_obj - timedelta(days=date_obj.weekday())).strftime("%Y-%m-%d")
+    week_start = market_week_start(target_day)
 
     try:
         penalty_total = 10 * len(non_bettors)
@@ -556,7 +592,7 @@ async def vincitore(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total_prize = round(300 + variable_pool, 2)
             bonus_tesoretto = 0.0
 
-            if date_obj.weekday() == 4 and target_date not in CHIUSURE_MERCATO and tesoretto_val > 0:
+            if weekly_payout_day(target_day) and tesoretto_val > 0:
                 bonus_tesoretto = tesoretto_val
                 total_prize = round(total_prize + tesoretto_val, 2)
                 clear_unassigned_pot(week_start)
@@ -674,7 +710,7 @@ async def vincitore(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for uname in non_bettors.values():
                 msg += f"• @{uname}\n"
 
-        if date_obj.weekday() == 4 and target_date not in CHIUSURE_MERCATO and tesoretto_val > 0:
+        if weekly_payout_day(target_day) and tesoretto_val > 0:
             c.execute("UPDATE balances SET balance = ROUND(balance + ?, 2) WHERE user_id = ?", (tesoretto_val, winner_uid))
             clear_unassigned_pot(week_start)
             total_final = round(winner_tot + tesoretto_val, 2)
@@ -719,9 +755,11 @@ async def istruzioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "────────────────────\n"
         "⏰ <b>ORARI &amp; GIORNI DI GIOCO</b>\n"
         "────────────────────\n"
-        "• Si gioca solo nei giorni di mercato aperto (no weekend, no giorni in CHIUSURE_MERCATO).\n"
-        "• Le scommesse si possono fare dalle 00:00 alle 15:30.\n"
-        "• Non cagate il cazzo per i giorni in cui c'è il cambio dell'ora sfasato con gli USA.\n\n"
+        "• Si gioca solo nei giorni di mercato aperto secondo il calendario NYSE.\n"
+        "• Scommesse dalle 00:00 fino all’apertura di New York: normalmente 15:30, "
+        "14:30 quando gli orari legali USA e Italia sono sfasati.\n"
+        "• Risultati 10 minuti dopo la chiusura NYSE: normalmente 22:10, "
+        "21:10 durante lo sfasamento o 19:10 nella seduta abbreviata di novembre.\n\n"
 
         "────────────────────\n"
         "🏆 <b>CALCOLO RISULTATI</b>\n"
@@ -769,7 +807,8 @@ async def istruzioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• Questi 10€ a testa vengono accumulati in un tesoretto settimanale.\n"
         "• Il comando /vincitore aggiorna il tesoretto e il saldo dei non scommettitori.\n\n"
         "Assegnazione tesoretto:\n"
-        "• Il venerdì è il grande giorno! Chi arriva primo il venerdì si porta a casa il tesoretto della settimana!\n\n"
+        "• Il venerdì di mercato aperto, chi arriva primo vince il tesoretto accumulato. "
+        "Se il venerdì è festivo, il tesoretto passa al prossimo venerdì utile.\n\n"
 
         "────────────────────\n"
         "📊 <b>PRINCIPALI COMANDI</b>\n"
@@ -779,12 +818,12 @@ async def istruzioni(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/vincitore\n"
         "  Calcola e mostra i risultati del giorno corrente (se non è già stato calcolato).\n\n"
         "/vincitore yesterday\n"
-        "  Stessa cosa ma riferita a ieri:\n"
-        "  – usa la data di ieri,\n"
-        "  – aggiorna saldi e tesoretto di quella data,\n"
-        "  – non ricalcola se esiste già un record in winners per quella data.\n\n"
+        "  Calcola l’ultima seduta di mercato precedente, saltando weekend e festività. "
+        "Non ricalcola i risultati già salvati.\n"
+        "/vincitore YYYY-MM-DD\n"
+        "  Recupera il risultato di una data specifica, se disponibile.\n\n"
         "/scommesse\n"
-        "  Mostra le scommesse registrate per la giornata in corso.\n\n"
+        "  Mostra le scommesse di oggi; usa yesterday o YYYY-MM-DD per una seduta passata.\n\n"
         "/classifica\n"
         "  Mostra la classifica completa con i saldi correnti.\n\n"
         "/bilancio\n"
@@ -816,9 +855,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🤖 <b>Comandi disponibili</b>\n\n"
         "<b>Gioco</b>\n"
         "• /bet &lt;valore&gt; — registra la scommessa giornaliera.\n"
-        "• /scommesse — mostra le scommesse del giorno.\n"
+        "• /scommesse — mostra le scommesse di oggi (yesterday o YYYY-MM-DD per una seduta passata).\n"
         "• /vincitore — calcola il vincitore del giorno dopo la chiusura.\n"
-        "• /vincitore yesterday — calcola il vincitore del giorno precedente.\n"
+        "• /vincitore yesterday — ultima seduta precedente; YYYY-MM-DD per una data precisa.\n"
         "• /classifica — mostra la classifica completa.\n"
         "• /bilancio — mostra il tuo saldo personale.\n"
         "• /tesoretto — mostra il tesoretto disponibile.\n\n"
@@ -1019,20 +1058,18 @@ REMINDER_OFFSETS = [
     (10,  "Mancano 10 minuti"),
 ]
 
-async def reminder_tick(context: ContextTypes.DEFAULT_TYPE):
-    """Usato se JobQueue è disponibile."""
-    now = datetime.now(ITALY_TZ)
-    if now.weekday() in [5, 6]:
+async def _send_reminders(bot, bot_data, now):
+    """Single calendar-aware reminder implementation for both schedulers."""
+    if not is_trading_day(now.date()):
         return
-    cutoff = now.replace(hour=CUTOFF_TIME.hour, minute=CUTOFF_TIME.minute, second=0, microsecond=0)
-    if now > cutoff:
-        tomorrow = now + timedelta(days=1)
-        cutoff = tomorrow.replace(hour=CUTOFF_TIME.hour, minute=CUTOFF_TIME.minute, second=0, microsecond=0)
-    target_date = cutoff.strftime("%Y-%m-%d")
-    if target_date in CHIUSURE_MERCATO:
+    cutoff = bet_cutoff(now.date())
+    if now >= cutoff:
         return
-    bot_state = context.application.bot_data
-    sent_reminders = bot_state.setdefault("sent_reminders", {})
+    target_date = now.date().isoformat()
+    sent_reminders = bot_data.setdefault("sent_reminders", {})
+    for old_date in list(sent_reminders):
+        if old_date != target_date:
+            del sent_reminders[old_date]
     already = sent_reminders.setdefault(target_date, set())
     for offset, label in REMINDER_OFFSETS:
         if offset in already:
@@ -1045,59 +1082,33 @@ async def reminder_tick(context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logging.error(f"Errore DB nel reminder: {e}")
                 count = "non disponibile"
-            cutoff_str = f"{CUTOFF_TIME.hour:02d}:{CUTOFF_TIME.minute:02d}"
             message = (
-                f"🔔 {label}: il termine delle scommesse è alle {cutoff_str}.\n"
+                f"🔔 {label}: il termine delle scommesse è alle {cutoff:%H:%M}.\n"
                 f"Finora {count} scommesse per il {target_date}.\n"
                 f"Usa /scommesse per scoprire chi non è una fighetta!"
             )
             try:
-                await context.bot.send_message(chat_id=GROUP_TOPIC_CHAT_ID, text=message, parse_mode=ParseMode.HTML)
+                await bot.send_message(chat_id=GROUP_TOPIC_CHAT_ID, text=message, parse_mode=ParseMode.HTML)
+                already.add(offset)
             except Exception as e:
                 logging.error(f"Errore invio reminder: {e}")
-            already.add(offset)
+
+
+async def reminder_tick(context: ContextTypes.DEFAULT_TYPE):
+    """Usato se JobQueue è disponibile."""
+    await _send_reminders(context.bot, context.application.bot_data, datetime.now(ITALY_TZ))
+
 
 async def reminder_scheduler(application: Application):
     """Fallback automatico se JobQueue non è disponibile."""
     while True:
         try:
-            now = datetime.now(ITALY_TZ)
-            if now.weekday() in [5, 6]:
-                await asyncio.sleep(60); continue
-            cutoff = now.replace(hour=CUTOFF_TIME.hour, minute=CUTOFF_TIME.minute, second=0, microsecond=0)
-            if now > cutoff:
-                tomorrow = now + timedelta(days=1)
-                cutoff = tomorrow.replace(hour=CUTOFF_TIME.hour, minute=CUTOFF_TIME.minute, second=0, microsecond=0)
-            target_date = cutoff.strftime("%Y-%m-%d")
-            if target_date in CHIUSURE_MERCATO:
-                await asyncio.sleep(60); continue
-            sent = application.bot_data.setdefault("sent_reminders", {}).setdefault(target_date, set())
-            for offset, label in REMINDER_OFFSETS:
-                if offset in sent:
-                    continue
-                reminder_time = cutoff - timedelta(minutes=offset)
-                if reminder_time <= now < reminder_time + timedelta(minutes=1):
-                    try:
-                        c.execute("SELECT COUNT(*) FROM predictions WHERE date = ?", (target_date,))
-                        count = c.fetchone()[0]
-                    except Exception as e:
-                        logging.error(f"Errore DB nel reminder: {e}")
-                        count = "non disponibile"
-                    cutoff_str = f"{CUTOFF_TIME.hour:02d}:{CUTOFF_TIME.minute:02d}"
-                    message = (
-                        f"🔔 {label}: il termine delle scommesse è alle {cutoff_str}.\n"
-                        f"Finora {count} scommesse per il {target_date}.\n"
-                        f"Usa /scommesse per scoprire chi non è una fighetta!"
-                    )
-                    try:
-                        await application.bot.send_message(chat_id=GROUP_TOPIC_CHAT_ID, text=message, parse_mode=ParseMode.HTML)
-                    except Exception as e:
-                        logging.error(f"Errore invio reminder: {e}")
-                    sent.add(offset)
+            await _send_reminders(application.bot, application.bot_data, datetime.now(ITALY_TZ))
             await asyncio.sleep(30)
         except Exception as e:
             logging.error(f"Reminder loop error: {e}")
             await asyncio.sleep(5)
+
 
 async def configure_bot_commands(application: Application):
     """Replace stale command menus in every scope used by this bot."""
